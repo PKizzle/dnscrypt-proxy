@@ -300,8 +300,9 @@ func (ui *MonitoringUI) UpdateMetrics(pluginsState PluginsState, msg *dns.Msg) {
 	// Only count cache statistics for queries that participate in caching:
 	// - Cache hits (cacheHit == true)
 	// - Cache misses (queries that went to a DNS server: serverName != "-")
-	// This excludes blocked queries (REJECT/DROP) that never reach the cache or server
-	shouldCountCacheStats := pluginsState.cacheHit || pluginsState.serverName != "-"
+	// This excludes blocked queries (REJECT/DROP) that never reach the cache or server,
+	// and every query when the cache is disabled
+	shouldCountCacheStats := ui.proxy.cache && (pluginsState.cacheHit || pluginsState.serverName != "-")
 	if shouldCountCacheStats {
 		if pluginsState.cacheHit {
 			mc.cacheHits++

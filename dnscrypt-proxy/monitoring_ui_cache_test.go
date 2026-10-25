@@ -19,6 +19,7 @@ func TestCacheStatisticsAccuracy(t *testing.T) {
 			MaxQueryLogEntries: 100,
 			MaxMemoryMB:        1,
 		},
+		cache: true,
 	}
 
 	// Create monitoring UI and metrics collector
@@ -190,5 +191,32 @@ func TestCacheStatisticsAccuracy(t *testing.T) {
 	}
 	if blockedQueries != 2 {
 		t.Errorf("Expected blocked_queries to be 2, got %d", blockedQueries)
+	}
+
+	// Test case 5: Without the cache, an upstream answer is neither a hit nor a miss
+	{
+		off := NewMonitoringUI(&Proxy{monitoringUI: proxy.monitoringUI})
+		if off == nil {
+			t.Fatal("Failed to create monitoring UI")
+		}
+
+		msg := &dns.Msg{}
+		msg.Question = []dns.RR{&dns.A{Hdr: dns.Header{Name: "nocache.com.", Class: dns.ClassINET}}}
+
+		pluginsState := PluginsState{
+			requestStart: time.Now(),
+			timeout:      5 * time.Second,
+			qName:        "nocache.com.",
+			serverName:   "cloudflare",
+			clientProto:  "udp",
+			returnCode:   PluginsReturnCodePass,
+		}
+
+		off.UpdateMetrics(pluginsState, msg)
+
+		if off.metricsCollector.cacheHits != 0 || off.metricsCollector.cacheMisses != 0 {
+			t.Errorf("With the cache off, hits/misses should be 0/0, got %d/%d",
+				off.metricsCollector.cacheHits, off.metricsCollector.cacheMisses)
+		}
 	}
 }
