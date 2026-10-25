@@ -1053,44 +1053,11 @@ func setStaticCacheHeaders(w http.ResponseWriter, maxAge int) {
 	w.Header().Set("Expires", time.Now().Add(time.Duration(maxAge)*time.Second).Format(http.TimeFormat))
 }
 
-// handleTestQuery - Handles test query requests for debugging
-func (ui *MonitoringUI) handleTestQuery(w http.ResponseWriter, r *http.Request) {
-	// Test queries modify state - no cache
-	setDynamicCacheHeaders(w)
-
-	// Create a fake DNS message
-	msg := dns.NewMsg("test.example.com.", dns.TypeA)
-
-	// Create a fake plugin state
-	testStart := time.Now().Add(-10 * time.Millisecond)
-	pluginsState := PluginsState{
-		qName:        "test.example.com",
-		serverName:   "cloudflare",
-		clientProto:  "udp",
-		questionMsg:  msg,
-		cacheHit:     false,
-		requestStart: testStart,
-	}
-
-	// Update metrics
-	ui.UpdateMetrics(pluginsState, msg)
-
-	// Return success
-	w.Header().Set("Content-Type", "text/plain")
-	w.Write([]byte("Test query added"))
-}
-
 // handleRoot - Handles the root path
 func (ui *MonitoringUI) handleRoot(w http.ResponseWriter, r *http.Request) {
 	// Handle preflight OPTIONS request
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	// Test function to add a fake query for debugging
-	if r.URL.Query().Get("test") == "1" {
-		ui.handleTestQuery(w, r)
 		return
 	}
 
