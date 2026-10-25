@@ -442,6 +442,7 @@ function connectWebSocket() {
 
         // Create WebSocket connection
         var newWs = new WebSocket(wsUrl);
+        var keepAlive = null;
 
         // Connection opened
         newWs.onopen = function() {
@@ -454,6 +455,13 @@ function connectWebSocket() {
             } catch (e) {
                 console.error('Error sending ping:', e);
             }
+
+            // The server closes connections that stay silent for 90 seconds
+            keepAlive = setInterval(function() {
+                if (newWs.readyState === WebSocket.OPEN) {
+                    newWs.send(JSON.stringify({type: 'ping'}));
+                }
+            }, 30000);
         };
 
         // Listen for messages
@@ -485,6 +493,7 @@ function connectWebSocket() {
         // Connection closed
         newWs.onclose = function(event) {
             console.log('WebSocket disconnected, code:', event.code, 'reason:', event.reason || 'No reason provided');
+            clearInterval(keepAlive);
 
             // Try to reconnect with exponential backoff
             if (wsReconnectAttempts < maxReconnectAttempts) {

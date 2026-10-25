@@ -136,6 +136,10 @@ type MonitoringUI struct {
 	broadcastMinDelay time.Duration
 	pendingBroadcast  bool
 
+	// Closes a WebSocket that has not sent anything for this long; the
+	// dashboard pings every 30 seconds
+	wsReadTimeout time.Duration
+
 	// Prometheus metrics
 	prometheusPath string
 }
@@ -205,6 +209,7 @@ func NewMonitoringUI(proxy *Proxy) *MonitoringUI {
 		proxy:   proxy,
 		// Initialize broadcast rate limiting with 100ms minimum delay
 		broadcastMinDelay: 100 * time.Millisecond,
+		wsReadTimeout:     90 * time.Second,
 		// Initialize Prometheus path
 		prometheusPath: func() string {
 			if proxy.monitoringUI.PrometheusPath != "" {
@@ -1178,16 +1183,10 @@ func (ui *MonitoringUI) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 			dlog.Debugf("WebSocket connection closed and cleaned up")
 		}()
 
-		// Set up ping/pong handlers for keep-alive (using WebSocket protocol level)
-		conn.SetReadDeadline(time.Now().Add(120 * time.Second))
-		conn.SetPongHandler(func(string) error {
-			dlog.Debugf("Received pong from client")
-			conn.SetReadDeadline(time.Now().Add(120 * time.Second))
-			return nil
-		})
-
 		for {
-			// Read message from client
+			// Read message from client; a client that went away without
+			// closing the connection is dropped once the deadline passes
+			conn.SetReadDeadline(time.Now().Add(ui.wsReadTimeout))
 			var msg map[string]any
 			err := conn.ReadJSON(&msg)
 			if err != nil {
