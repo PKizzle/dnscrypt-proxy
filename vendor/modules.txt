@@ -70,7 +70,7 @@ github.com/jedisct1/go-clocksmith
 # github.com/jedisct1/go-dnsstamps v0.0.0-20260518121737-6579dc73e4a2
 ## explicit; go 1.18
 github.com/jedisct1/go-dnsstamps
-# github.com/jedisct1/go-hpke-compact v0.0.0-20260917221930-f479271ae452
+# github.com/jedisct1/go-hpke-compact v0.10.0
 ## explicit; go 1.26.0
 github.com/jedisct1/go-hpke-compact
 # github.com/jedisct1/go-ipcrypt v0.1.2
