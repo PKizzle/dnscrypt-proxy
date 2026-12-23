@@ -7,6 +7,7 @@ type FrameType uint64
 // These constants correspond to those defined in RFC 9000.
 // Stream frame types are not listed explicitly here; use FrameType.IsStreamFrameType() to identify them.
 const (
+	FrameTypePadding     FrameType = 0x0
 	FrameTypePing        FrameType = 0x1
 	FrameTypeAck         FrameType = 0x2
 	FrameTypeAckECN      FrameType = 0x3
@@ -68,7 +69,7 @@ func (t FrameType) isAllowedAtEncLevel(encLevel protocol.EncryptionLevel) bool {
 		}
 	case protocol.Encryption0RTT:
 		switch t {
-		case FrameTypeCrypto, FrameTypeAck, FrameTypeAckECN, FrameTypeConnectionClose, FrameTypeNewToken, FrameTypePathResponse, FrameTypeRetireConnectionID:
+		case FrameTypeCrypto, FrameTypeAck, FrameTypeAckECN, FrameTypeNewToken, FrameTypePathResponse, FrameTypeRetireConnectionID, FrameTypeHandshakeDone:
 			return false
 		default:
 			return true
