@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/ackhandler"
@@ -21,24 +20,27 @@ var (
 	ErrPathNotValidated = errors.New("path not yet validated")
 )
 
-var errPathDoesNotExist = errors.New("path does not exist")
-
 // Path is a network path.
 type Path struct {
 	id          pathID
 	pathManager *pathManagerOutgoing
-	tr          *Transport
 	initialRTT  time.Duration
 
-	enablePath func()
-	validated  atomic.Bool
-	abandon    chan struct{}
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 }
 
+// Probe validates the path, checking that the peer is reachable on it.
+// It blocks until the path is validated, the context is canceled, or the path is closed.
+// Once it returns nil, the connection can switch to the path using [Path.Switch].
+// Probing a path again resets its validation: switching to it fails until the new probe succeeds.
+// It must not be called concurrently.
 func (p *Path) Probe(ctx context.Context) error {
-	path := p.pathManager.addPath(p, p.enablePath)
-
-	p.pathManager.enqueueProbe(p)
+	probeSent, validated, ok := p.pathManager.ResetValidation(p.id)
+	if !ok {
+		return ErrPathClosed
+	}
+	p.pathManager.EnqueueProbe(p.id)
 	nextProbeDur := p.initialRTT
 	var timer *time.Timer
 	var timerChan <-chan time.Time
@@ -46,14 +48,13 @@ func (p *Path) Probe(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case <-path.Validated():
-			p.validated.Store(true)
+		case <-validated:
 			return nil
 		case <-timerChan:
 			nextProbeDur *= 2 // exponential backoff
-			p.pathManager.enqueueProbe(p)
-		case <-path.ProbeSent():
-		case <-p.abandon:
+			p.pathManager.EnqueueProbe(p.id)
+		case <-probeSent:
+		case <-p.closeCtx.Done():
 			return ErrPathClosed
 		}
 
@@ -67,39 +68,22 @@ func (p *Path) Probe(ctx context.Context) error {
 
 // Switch switches the QUIC connection to this path.
 // It immediately stops sending on the old path, and sends on this new path.
+// It is possible to switch back to the old path without probing it again, until it is closed.
 func (p *Path) Switch() error {
-	if err := p.pathManager.switchToPath(p.id); err != nil {
-		switch {
-		case errors.Is(err, ErrPathNotValidated):
-			return err
-		case errors.Is(err, errPathDoesNotExist) && !p.validated.Load():
-			select {
-			case <-p.abandon:
-				return ErrPathClosed
-			default:
-				return ErrPathNotValidated
-			}
-		default:
-			return ErrPathClosed
-		}
-	}
-	return nil
+	return p.pathManager.SwitchToPath(p.id)
 }
 
 // Close abandons a path.
 // It is not possible to close the path that’s currently active.
 // After closing, the path cannot be successfully probed again with [Path.Probe].
 func (p *Path) Close() error {
-	select {
-	case <-p.abandon:
+	if p.closeCtx.Err() != nil {
 		return nil
-	default:
 	}
-
-	if err := p.pathManager.removePath(p.id); err != nil {
+	if err := p.pathManager.RemovePath(p.id); err != nil {
 		return err
 	}
-	close(p.abandon)
+	p.closeCancel()
 	return nil
 }
 
@@ -109,11 +93,8 @@ type pathOutgoing struct {
 	isValidated    bool
 	probeSent      chan struct{} // receives when a PATH_CHALLENGE is sent
 	validated      chan struct{} // closed when the path the corresponding PATH_RESPONSE is received
-	enablePath     func()
+	enablePath     func(pathID)
 }
-
-func (p *pathOutgoing) ProbeSent() <-chan struct{} { return p.probeSent }
-func (p *pathOutgoing) Validated() <-chan struct{} { return p.validated }
 
 type pathManagerOutgoing struct {
 	getConnID       func(pathID) (_ protocol.ConnectionID, ok bool)
@@ -123,6 +104,7 @@ type pathManagerOutgoing struct {
 	mx             sync.Mutex
 	activePath     pathID
 	pathsToProbe   []pathID
+	pathsToRetire  []pathID // closed paths whose connection ID wasn't retired yet
 	paths          map[pathID]*pathOutgoing
 	nextPathID     pathID
 	pathToSwitchTo *pathOutgoing
@@ -146,34 +128,31 @@ func newPathManagerOutgoing(
 	}
 }
 
-func (pm *pathManagerOutgoing) addPath(p *Path, enablePath func()) *pathOutgoing {
+// ResetValidation marks the path as not validated, and returns its probeSent and validated channels.
+// It returns false if the path was closed.
+func (pm *pathManagerOutgoing) ResetValidation(id pathID) (probeSent, validated <-chan struct{}, ok bool) {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
-	// path might already exist, and just being re-probed
-	if existingPath, ok := pm.paths[p.id]; ok {
-		existingPath.validated = make(chan struct{})
-		return existingPath
+	p, ok := pm.paths[id]
+	if !ok {
+		return nil, nil, false
 	}
-
-	path := &pathOutgoing{
-		tr:         p.tr,
-		probeSent:  make(chan struct{}, 1),
-		validated:  make(chan struct{}),
-		enablePath: enablePath,
-	}
-	pm.paths[p.id] = path
-	return path
+	// only a PATH_RESPONSE to a new PATH_CHALLENGE validates the path again
+	p.isValidated = false
+	p.pathChallenges = nil
+	p.validated = make(chan struct{})
+	return p.probeSent, p.validated, true
 }
 
-func (pm *pathManagerOutgoing) enqueueProbe(p *Path) {
+func (pm *pathManagerOutgoing) EnqueueProbe(id pathID) {
 	pm.mx.Lock()
-	pm.pathsToProbe = append(pm.pathsToProbe, p.id)
+	pm.pathsToProbe = append(pm.pathsToProbe, id)
 	pm.mx.Unlock()
 	pm.scheduleSending()
 }
 
-func (pm *pathManagerOutgoing) removePath(id pathID) error {
+func (pm *pathManagerOutgoing) RemovePath(id pathID) error {
 	if err := pm.removePathImpl(id); err != nil {
 		return err
 	}
@@ -191,18 +170,18 @@ func (pm *pathManagerOutgoing) removePathImpl(id pathID) error {
 	if _, ok := pm.paths[id]; !ok {
 		return nil
 	}
-	pm.retireConnID(id)
+	pm.pathsToRetire = append(pm.pathsToRetire, id)
 	delete(pm.paths, id)
 	return nil
 }
 
-func (pm *pathManagerOutgoing) switchToPath(id pathID) error {
+func (pm *pathManagerOutgoing) SwitchToPath(id pathID) error {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
 	p, ok := pm.paths[id]
 	if !ok {
-		return errPathDoesNotExist
+		return ErrPathClosed
 	}
 	if !p.isValidated {
 		return ErrPathNotValidated
@@ -212,19 +191,24 @@ func (pm *pathManagerOutgoing) switchToPath(id pathID) error {
 	return nil
 }
 
-func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, enablePath func()) *Path {
+func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, enablePath func(pathID)) *Path {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
 	id := pm.nextPathID
 	pm.nextPathID++
+	pm.paths[id] = &pathOutgoing{
+		tr:         t,
+		probeSent:  make(chan struct{}, 1),
+		enablePath: enablePath,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Path{
 		pathManager: pm,
 		id:          id,
-		tr:          t,
-		enablePath:  enablePath,
 		initialRTT:  initialRTT,
-		abandon:     make(chan struct{}),
+		closeCtx:    ctx,
+		closeCancel: cancel,
 	}
 }
 
@@ -258,7 +242,7 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 	p.pathChallenges = append(p.pathChallenges, b)
 
 	pm.pathsToProbe = pm.pathsToProbe[1:]
-	p.enablePath()
+	p.enablePath(id)
 	select {
 	case p.probeSent <- struct{}{}:
 	default:
@@ -268,6 +252,19 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		Handler: (*pathManagerOutgoingAckHandler)(pm),
 	}
 	return connID, frame, p.tr, true
+}
+
+// Transport returns the Transport of the path.
+// It returns false if there's no such path, e.g. because it was closed.
+func (pm *pathManagerOutgoing) Transport(id pathID) (*Transport, bool) {
+	pm.mx.Lock()
+	defer pm.mx.Unlock()
+
+	p, ok := pm.paths[id]
+	if !ok {
+		return nil, false
+	}
+	return p.tr, true
 }
 
 func (pm *pathManagerOutgoing) HandlePathResponseFrame(f *wire.PathResponseFrame) {
@@ -288,16 +285,23 @@ func (pm *pathManagerOutgoing) HandlePathResponseFrame(f *wire.PathResponseFrame
 	}
 }
 
-func (pm *pathManagerOutgoing) ShouldSwitchPath() (*Transport, bool) {
+// ApplyPathChanges applies Close and Switch calls on the run loop:
+// it retires the connection IDs of closed paths, and returns the path to switch to, if any.
+func (pm *pathManagerOutgoing) ApplyPathChanges() (pathID, *Transport, bool) {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
+	for _, id := range pm.pathsToRetire {
+		pm.retireConnID(id)
+	}
+	pm.pathsToRetire = pm.pathsToRetire[:0]
+
 	if pm.pathToSwitchTo == nil {
-		return nil, false
+		return invalidPathID, nil, false
 	}
 	p := pm.pathToSwitchTo
 	pm.pathToSwitchTo = nil
-	return p.tr, true
+	return pm.activePath, p.tr, true
 }
 
 type pathManagerOutgoingAckHandler pathManagerOutgoing

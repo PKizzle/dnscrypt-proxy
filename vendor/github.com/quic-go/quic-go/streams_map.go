@@ -22,39 +22,44 @@ type streamsMap struct {
 	ctx         context.Context // not used for cancellations, but carries the values associated with the connection
 	perspective protocol.Perspective
 
-	maxIncomingBidiStreams uint64
-	maxIncomingUniStreams  uint64
+	maxIncomingBidiStreams     uint64
+	maxIncomingUniStreams      uint64
+	requireStreamCreditRelease bool
 
-	sender            streamSender
-	queueControlFrame func(wire.Frame)
-	newFlowController func(protocol.StreamID) *streamFlowController
+	sender               streamSender
+	updateStreamsBlocked func(_ protocol.StreamType, limit protocol.StreamNum, blocked bool)
+	queueMaxStreams      func(protocol.StreamType, protocol.StreamNum)
+	newFlowController    func(protocol.StreamID) *streamFlowController
 
-	mutex                 sync.Mutex
-	outgoingBidiStreams   *outgoingStreamsMap[*Stream]
-	outgoingUniStreams    *outgoingStreamsMap[*SendStream]
-	incomingBidiStreams   *incomingStreamsMap[*Stream]
-	incomingUniStreams    *incomingStreamsMap[*ReceiveStream]
-	reset                 bool
-	supportsResetStreamAt bool
+	mutex               sync.Mutex
+	outgoingBidiStreams *outgoingStreamsMap[*Stream]
+	outgoingUniStreams  *outgoingStreamsMap[*SendStream]
+	incomingBidiStreams *incomingStreamsMap[*Stream]
+	incomingUniStreams  *incomingStreamsMap[*ReceiveStream]
+	reset               bool
 }
 
 func newStreamsMap(
 	ctx context.Context,
 	sender streamSender,
-	queueControlFrame func(wire.Frame),
+	updateStreamsBlocked func(_ protocol.StreamType, limit protocol.StreamNum, blocked bool),
+	queueMaxStreams func(protocol.StreamType, protocol.StreamNum),
 	newFlowController func(protocol.StreamID) *streamFlowController,
 	maxIncomingBidiStreams uint64,
 	maxIncomingUniStreams uint64,
+	requireStreamCreditRelease bool,
 	perspective protocol.Perspective,
 ) *streamsMap {
 	m := &streamsMap{
-		ctx:                    ctx,
-		perspective:            perspective,
-		queueControlFrame:      queueControlFrame,
-		newFlowController:      newFlowController,
-		maxIncomingBidiStreams: maxIncomingBidiStreams,
-		maxIncomingUniStreams:  maxIncomingUniStreams,
-		sender:                 sender,
+		ctx:                        ctx,
+		perspective:                perspective,
+		updateStreamsBlocked:       updateStreamsBlocked,
+		queueMaxStreams:            queueMaxStreams,
+		newFlowController:          newFlowController,
+		maxIncomingBidiStreams:     maxIncomingBidiStreams,
+		maxIncomingUniStreams:      maxIncomingUniStreams,
+		requireStreamCreditRelease: requireStreamCreditRelease,
+		sender:                     sender,
 	}
 	m.initMaps()
 	return m
@@ -64,26 +69,27 @@ func (m *streamsMap) initMaps() {
 	m.outgoingBidiStreams = newOutgoingStreamsMap(
 		protocol.StreamTypeBidi,
 		func(id protocol.StreamID) *Stream {
-			return newStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt)
+			return newStream(m.ctx, id, m.sender, m.newFlowController(id))
 		},
-		m.queueControlFrame,
+		m.updateStreamsBlocked,
 		m.perspective,
 	)
 	m.incomingBidiStreams = newIncomingStreamsMap(
 		protocol.StreamTypeBidi,
 		func(id protocol.StreamID) *Stream {
-			return newStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt)
+			return newStream(m.ctx, id, m.sender, m.newFlowController(id))
 		},
 		m.maxIncomingBidiStreams,
-		m.queueControlFrame,
+		m.requireStreamCreditRelease,
+		m.queueMaxStreams,
 		m.perspective,
 	)
 	m.outgoingUniStreams = newOutgoingStreamsMap(
 		protocol.StreamTypeUni,
 		func(id protocol.StreamID) *SendStream {
-			return newSendStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt)
+			return newSendStream(m.ctx, id, m.sender, m.newFlowController(id))
 		},
-		m.queueControlFrame,
+		m.updateStreamsBlocked,
 		m.perspective,
 	)
 	m.incomingUniStreams = newIncomingStreamsMap(
@@ -92,7 +98,8 @@ func (m *streamsMap) initMaps() {
 			return newReceiveStream(id, m.sender, m.newFlowController(id))
 		},
 		m.maxIncomingUniStreams,
-		m.queueControlFrame,
+		m.requireStreamCreditRelease,
+		m.queueMaxStreams,
 		m.perspective,
 	)
 }
@@ -177,6 +184,19 @@ func (m *streamsMap) DeleteStream(id protocol.StreamID) error {
 		return m.incomingBidiStreams.DeleteStream(id)
 	}
 	panic("")
+}
+
+func (m *streamsMap) ReleaseStreamCredit(id protocol.StreamID) {
+	// the stream credit for outgoing streams is issued by the peer
+	if protocol.StreamInitiator(id) == m.perspective {
+		return
+	}
+	switch protocol.StreamTypeOf(id) {
+	case protocol.StreamTypeUni:
+		m.incomingUniStreams.ReleaseStreamCredit(id)
+	case protocol.StreamTypeBidi:
+		m.incomingBidiStreams.ReleaseStreamCredit(id)
+	}
 }
 
 func (m *streamsMap) HandleMaxStreamsFrame(f *wire.MaxStreamsFrame) {
@@ -317,11 +337,6 @@ func (m *streamsMap) HandleStreamFrame(f *wire.StreamFrame, rcvTime monotime.Tim
 }
 
 func (m *streamsMap) HandleTransportParameters(p *wire.TransportParameters) {
-	m.supportsResetStreamAt = p.EnableResetStreamAt
-	if p.EnableResetStreamAt {
-		m.outgoingBidiStreams.EnableResetStreamAt()
-		m.outgoingUniStreams.EnableResetStreamAt()
-	}
 	m.outgoingBidiStreams.UpdateSendWindow(p.InitialMaxStreamDataBidiRemote)
 	m.outgoingBidiStreams.SetMaxStream(p.MaxBidiStreamNum.StreamID(protocol.StreamTypeBidi, m.perspective))
 	m.outgoingUniStreams.UpdateSendWindow(p.InitialMaxStreamDataUni)
@@ -345,7 +360,6 @@ func (m *streamsMap) ResetFor0RTT() {
 	defer m.mutex.Unlock()
 	m.reset = true
 	m.CloseWithError(Err0RTTRejected)
-	m.supportsResetStreamAt = false
 	m.initMaps()
 }
 

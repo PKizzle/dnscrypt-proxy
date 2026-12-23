@@ -5,38 +5,37 @@ import (
 	"slices"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/ackhandler"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
 	"github.com/quic-go/quic-go/internal/wire"
 )
 
-type connRunnerCallbacks struct {
-	AddConnectionID    func(protocol.ConnectionID)
-	RemoveConnectionID func(protocol.ConnectionID)
-	ReplaceWithClosed  func([]protocol.ConnectionID, []byte, time.Duration)
-}
-
 // The memory address of the Transport is used as the key.
-type connRunners map[connRunner]connRunnerCallbacks
+// The value is the pathReceiver that the connection's connection IDs are registered with on that Transport.
+type connRunners map[connRunner]*pathReceiver
 
 func (cr connRunners) AddConnectionID(id protocol.ConnectionID) {
-	for _, c := range cr {
-		c.AddConnectionID(id)
+	for r, h := range cr {
+		r.Add(id, h)
 	}
 }
 
 func (cr connRunners) RemoveConnectionID(id protocol.ConnectionID) {
-	for _, c := range cr {
-		c.RemoveConnectionID(id)
+	for r := range cr {
+		r.Remove(id)
 	}
 }
 
 func (cr connRunners) ReplaceWithClosed(ids []protocol.ConnectionID, b []byte, expiry time.Duration) {
-	for _, c := range cr {
-		c.ReplaceWithClosed(ids, b, expiry)
+	for r := range cr {
+		r.ReplaceWithClosed(ids, b, expiry)
 	}
 }
+
+// maxConnIDsToRetire is the maximum number of retired connection IDs that are kept until they expire.
+const maxConnIDsToRetire = 8 * protocol.MaxIssuedConnectionIDs
 
 type connIDToRetire struct {
 	t      monotime.Time
@@ -44,34 +43,33 @@ type connIDToRetire struct {
 }
 
 type connIDGenerator struct {
-	generator   ConnectionIDGenerator
-	highestSeq  uint64
-	connRunners connRunners
+	generator        ConnectionIDGenerator
+	highestSeqIssued uint64
+	highestSeqSent   uint64 // the highest sequence number sent in a NEW_CONNECTION_ID frame
+	connRunners      connRunners
 
 	activeSrcConnIDs        map[uint64]protocol.ConnectionID
-	connIDsToRetire         []connIDToRetire       // sorted by t
-	initialClientDestConnID *protocol.ConnectionID // nil for the client
+	connIDsToRetire         []connIDToRetire      // sorted by t
+	initialClientDestConnID protocol.ConnectionID // invalid for the client
 
 	statelessResetter *statelessResetter
 
-	queueControlFrame func(wire.Frame)
+	newConnIDQueue []*wire.NewConnectionIDFrame // NEW_CONNECTION_ID frames that need to be sent
 }
 
 func newConnIDGenerator(
 	runner connRunner,
 	initialConnectionID protocol.ConnectionID,
-	initialClientDestConnID *protocol.ConnectionID, // nil for the client
+	initialClientDestConnID protocol.ConnectionID, // invalid for the client
 	statelessResetter *statelessResetter,
-	callbacks connRunnerCallbacks,
-	queueControlFrame func(wire.Frame),
+	handler *pathReceiver,
 	generator ConnectionIDGenerator,
 ) *connIDGenerator {
 	m := &connIDGenerator{
 		generator:         generator,
 		activeSrcConnIDs:  make(map[uint64]protocol.ConnectionID),
 		statelessResetter: statelessResetter,
-		connRunners:       map[connRunner]connRunnerCallbacks{runner: callbacks},
-		queueControlFrame: queueControlFrame,
+		connRunners:       connRunners{runner: handler},
 	}
 	m.activeSrcConnIDs[0] = initialConnectionID
 	m.initialClientDestConnID = initialClientDestConnID
@@ -97,10 +95,10 @@ func (m *connIDGenerator) SetMaxActiveConnIDs(limit uint64) error {
 }
 
 func (m *connIDGenerator) Retire(seq uint64, sentWithDestConnID protocol.ConnectionID, expiry monotime.Time) error {
-	if seq > m.highestSeq {
+	if seq > m.highestSeqSent {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
-			ErrorMessage: fmt.Sprintf("retired connection ID %d (highest issued: %d)", seq, m.highestSeq),
+			ErrorMessage: fmt.Sprintf("retired connection ID %d (highest sent: %d)", seq, m.highestSeqSent),
 		}
 	}
 	connID, ok := m.activeSrcConnIDs[seq]
@@ -117,10 +115,11 @@ func (m *connIDGenerator) Retire(seq uint64, sentWithDestConnID protocol.Connect
 	m.queueConnIDForRetiring(connID, expiry)
 
 	delete(m.activeSrcConnIDs, seq)
-	// Don't issue a replacement for the initial connection ID.
-	if seq == 0 {
-		return nil
-	}
+	// The peer retired the connection ID, so it received the NEW_CONNECTION_ID frame.
+	// Don't retransmit it.
+	m.newConnIDQueue = slices.DeleteFunc(m.newConnIDQueue, func(f *wire.NewConnectionIDFrame) bool {
+		return f.SequenceNumber == seq
+	})
 	return m.issueNewConnID()
 }
 
@@ -132,6 +131,13 @@ func (m *connIDGenerator) queueConnIDForRetiring(connID protocol.ConnectionID, e
 		idx = len(m.connIDsToRetire)
 	}
 	m.connIDsToRetire = slices.Insert(m.connIDsToRetire, idx, connIDToRetire{t: expiry, connID: connID})
+	// Without a limit, a peer could grow this list indefinitely by retiring each connection ID
+	// as soon as we issue it, while delaying its ACKs to inflate the PTO.
+	// Removing the connection ID that expires first only means we stop routing its packets a bit earlier.
+	if len(m.connIDsToRetire) > maxConnIDsToRetire {
+		m.connRunners.RemoveConnectionID(m.connIDsToRetire[0].connID)
+		m.connIDsToRetire = m.connIDsToRetire[1:]
+	}
 }
 
 func (m *connIDGenerator) issueNewConnID() error {
@@ -139,22 +145,45 @@ func (m *connIDGenerator) issueNewConnID() error {
 	if err != nil {
 		return err
 	}
-	m.activeSrcConnIDs[m.highestSeq+1] = connID
+	m.activeSrcConnIDs[m.highestSeqIssued+1] = connID
 	m.connRunners.AddConnectionID(connID)
-	m.queueControlFrame(&wire.NewConnectionIDFrame{
-		SequenceNumber:      m.highestSeq + 1,
+	m.newConnIDQueue = append(m.newConnIDQueue, &wire.NewConnectionIDFrame{
+		SequenceNumber:      m.highestSeqIssued + 1,
 		ConnectionID:        connID,
 		StatelessResetToken: m.statelessResetter.GetStatelessResetToken(connID),
 	})
-	m.highestSeq++
+	m.highestSeqIssued++
 	return nil
 }
 
-func (m *connIDGenerator) SetHandshakeComplete(connIDExpiry monotime.Time) {
-	if m.initialClientDestConnID != nil {
-		m.queueConnIDForRetiring(*m.initialClientDestConnID, connIDExpiry)
-		m.initialClientDestConnID = nil
+func (m *connIDGenerator) HasNewConnectionIDFrame() bool {
+	return len(m.newConnIDQueue) > 0
+}
+
+func (m *connIDGenerator) GetNewConnectionIDFrame(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.Frame, bool) {
+	if len(m.newConnIDQueue) == 0 {
+		return ackhandler.Frame{}, false
 	}
+	f := m.newConnIDQueue[0]
+	if f.Length(v) > maxLen {
+		return ackhandler.Frame{}, false
+	}
+	m.newConnIDQueue = m.newConnIDQueue[1:]
+	m.highestSeqSent = max(m.highestSeqSent, f.SequenceNumber)
+	return ackhandler.Frame{Frame: f, Handler: (*connIDGeneratorNewConnIDHandler)(m)}, true
+}
+
+func (m *connIDGenerator) SetHandshakeComplete(connIDExpiry monotime.Time) {
+	if m.initialClientDestConnID.Valid() {
+		m.queueConnIDForRetiring(m.initialClientDestConnID, connIDExpiry)
+		m.initialClientDestConnID = protocol.ConnectionID{}
+	}
+}
+
+// IsInitialClientDestConnID reports whether the connection ID is the one the client used on its Initial packets.
+// It returns false on the client, and once the handshake is complete.
+func (m *connIDGenerator) IsInitialClientDestConnID(id protocol.ConnectionID) bool {
+	return m.initialClientDestConnID.Valid() && m.initialClientDestConnID == id
 }
 
 func (m *connIDGenerator) RemoveRetiredConnIDs(now monotime.Time) {
@@ -171,8 +200,8 @@ func (m *connIDGenerator) RemoveRetiredConnIDs(now monotime.Time) {
 }
 
 func (m *connIDGenerator) RemoveAll() {
-	if m.initialClientDestConnID != nil {
-		m.connRunners.RemoveConnectionID(*m.initialClientDestConnID)
+	if m.initialClientDestConnID.Valid() {
+		m.connRunners.RemoveConnectionID(m.initialClientDestConnID)
 	}
 	for _, connID := range m.activeSrcConnIDs {
 		m.connRunners.RemoveConnectionID(connID)
@@ -184,8 +213,8 @@ func (m *connIDGenerator) RemoveAll() {
 
 func (m *connIDGenerator) ReplaceWithClosed(connClose []byte, expiry time.Duration) {
 	connIDs := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+len(m.connIDsToRetire)+1)
-	if m.initialClientDestConnID != nil {
-		connIDs = append(connIDs, *m.initialClientDestConnID)
+	if m.initialClientDestConnID.Valid() {
+		connIDs = append(connIDs, m.initialClientDestConnID)
 	}
 	for _, connID := range m.activeSrcConnIDs {
 		connIDs = append(connIDs, connID)
@@ -196,17 +225,42 @@ func (m *connIDGenerator) ReplaceWithClosed(connClose []byte, expiry time.Durati
 	m.connRunners.ReplaceWithClosed(connIDs, connClose, expiry)
 }
 
-func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks) {
+// Handler returns the pathReceiver that the connection IDs are registered with on the transport.
+func (m *connIDGenerator) Handler(runner connRunner) (*pathReceiver, bool) {
+	h, ok := m.connRunners[runner]
+	return h, ok
+}
+
+// AddConnRunner registers all connection IDs with the pathReceiver on the transport.
+// It returns false if the transport was already added.
+func (m *connIDGenerator) AddConnRunner(runner connRunner, h *pathReceiver) bool {
 	// The transport might have already been added earlier.
-	// This happens if the application migrates back to and old path.
+	// This happens for every PATH_CHALLENGE sent on the transport after the first one (including retransmissions),
+	// and if the application migrates back to an old path.
 	if _, ok := m.connRunners[runner]; ok {
-		return
+		return false
 	}
-	m.connRunners[runner] = r
-	if m.initialClientDestConnID != nil {
-		r.AddConnectionID(*m.initialClientDestConnID)
+	m.connRunners[runner] = h
+	if m.initialClientDestConnID.Valid() {
+		runner.Add(m.initialClientDestConnID, h)
 	}
 	for _, connID := range m.activeSrcConnIDs {
-		r.AddConnectionID(connID)
+		runner.Add(connID, h)
+	}
+	return true
+}
+
+type connIDGeneratorNewConnIDHandler connIDGenerator
+
+var _ ackhandler.FrameHandler = &connIDGeneratorNewConnIDHandler{}
+
+func (m *connIDGeneratorNewConnIDHandler) OnAcked(wire.Frame) {}
+
+// OnLost queues the frame for retransmission.
+// If the peer already retired the connection ID, it received the frame, and nothing is queued.
+func (m *connIDGeneratorNewConnIDHandler) OnLost(f wire.Frame) {
+	frame := f.(*wire.NewConnectionIDFrame)
+	if _, ok := m.activeSrcConnIDs[frame.SequenceNumber]; ok {
+		m.newConnIDQueue = append(m.newConnIDQueue, frame)
 	}
 }

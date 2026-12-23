@@ -78,9 +78,16 @@ func (c *Conn) logLongHeaderPacket(p *longHeaderPacket, ecn protocol.ECN, datagr
 		if p.ack != nil {
 			numFrames++
 		}
+		if p.PaddingLength > 0 {
+			numFrames++
+		}
 		frames := make([]qlog.Frame, 0, numFrames)
 		if p.ack != nil {
 			frames = append(frames, toQlogFrame(p.ack))
+		}
+		// PADDING is serialized right after the ACK frame
+		if p.PaddingLength > 0 {
+			frames = append(frames, qlog.Frame{Frame: &qlog.PaddingFrame{Length: int64(p.PaddingLength)}})
 		}
 		for _, f := range p.frames {
 			frames = append(frames, toQlogFrame(f.Frame))
@@ -99,7 +106,7 @@ func (c *Conn) logLongHeaderPacket(p *longHeaderPacket, ecn protocol.ECN, datagr
 			},
 			Raw: qlog.RawInfo{
 				Length:        int(p.length),
-				PayloadLength: int(p.header.Length),
+				PayloadLength: int(p.payloadLen),
 			},
 			DatagramPayloadChecksum: datagramPayloadChecksum,
 			Frames:                  frames,
@@ -109,10 +116,10 @@ func (c *Conn) logLongHeaderPacket(p *longHeaderPacket, ecn protocol.ECN, datagr
 }
 
 func (c *Conn) logShortHeaderPacket(p shortHeaderPacket, ecn protocol.ECN, size protocol.ByteCount) {
-	c.logShortHeaderPacketWithDatagramPayloadChecksum(p, ecn, size, false, 0)
+	c.logShortHeaderPacketWithDatagramPayloadChecksum(p, ecn, size, false, 0, "")
 }
 
-func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPacket, ecn protocol.ECN, size protocol.ByteCount, isCoalesced bool, datagramPayloadChecksum qlog.DatagramPayloadChecksum) {
+func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPacket, ecn protocol.ECN, size protocol.ByteCount, isCoalesced bool, datagramPayloadChecksum qlog.DatagramPayloadChecksum, tuple string) {
 	if c.logger.Debug() && !isCoalesced {
 		c.logger.Debugf("-> Sending packet %d (%d bytes) for connection %s, 1-RTT (ECN: %s)", p.PacketNumber, size, c.logID, ecn)
 	}
@@ -136,9 +143,16 @@ func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPack
 		if p.Ack != nil {
 			numFrames++
 		}
+		if p.PaddingLength > 0 {
+			numFrames++
+		}
 		fs := make([]qlog.Frame, 0, numFrames)
 		if p.Ack != nil {
 			fs = append(fs, toQlogFrame(p.Ack))
+		}
+		// PADDING is serialized right after the ACK frame
+		if p.PaddingLength > 0 {
+			fs = append(fs, qlog.Frame{Frame: &qlog.PaddingFrame{Length: int64(p.PaddingLength)}})
 		}
 		for _, f := range p.Frames {
 			fs = append(fs, toQlogFrame(f.Frame))
@@ -156,11 +170,13 @@ func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPack
 			},
 			Raw: qlog.RawInfo{
 				Length:        int(size),
-				PayloadLength: int(size - wire.ShortHeaderLen(p.DestConnID, p.PacketNumberLen)),
+				PayloadLength: int(p.PayloadLength),
 			},
 			DatagramPayloadChecksum: datagramPayloadChecksum,
 			Frames:                  fs,
 			ECN:                     toQlogECN(ecn),
+			IsMTUProbePacket:        p.IsPathMTUProbePacket,
+			Tuple:                   tuple,
 		})
 	}
 }
@@ -180,6 +196,7 @@ func (c *Conn) logCoalescedPacket(packet *coalescedPacket, ecn protocol.ECN) {
 				packet.shortHdrPacket.Length,
 				false,
 				datagramPayloadChecksum,
+				"",
 			)
 			return
 		}
@@ -193,13 +210,13 @@ func (c *Conn) logCoalescedPacket(packet *coalescedPacket, ecn protocol.ECN) {
 		c.logLongHeaderPacket(p, ecn, datagramPayloadChecksum)
 	}
 	if p := packet.shortHdrPacket; p != nil {
-		c.logShortHeaderPacketWithDatagramPayloadChecksum(*p, ecn, p.Length, true, datagramPayloadChecksum)
+		c.logShortHeaderPacketWithDatagramPayloadChecksum(*p, ecn, p.Length, true, datagramPayloadChecksum, "")
 	}
 }
 
-func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy protocol.Perspective, restore bool) {
+func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy protocol.Perspective) {
 	ev := qlog.ParametersSet{
-		Restore:                         restore,
+		SentBy:                          sentBy,
 		OriginalDestinationConnectionID: tp.OriginalDestinationConnectionID,
 		InitialSourceConnectionID:       tp.InitialSourceConnectionID,
 		RetrySourceConnectionID:         tp.RetrySourceConnectionID,
@@ -230,6 +247,12 @@ func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy prot
 			IPv6:                tp.PreferredAddress.IPv6,
 			ConnectionID:        tp.PreferredAddress.ConnectionID,
 			StatelessResetToken: tp.PreferredAddress.StatelessResetToken,
+		}
+	}
+	if tp.VersionInformation.ChosenVersion != 0 {
+		ev.VersionInformation = &qlog.VersionInformationParameter{
+			ChosenVersion:     tp.VersionInformation.ChosenVersion,
+			AvailableVersions: tp.VersionInformation.AvailableVersions,
 		}
 	}
 	c.qlogger.RecordEvent(ev)
@@ -264,12 +287,12 @@ func toQlogPacketType(pt protocol.PacketType) qlog.PacketType {
 	return qpt
 }
 
-func toPathEndpointInfo(addr *net.UDPAddr) qlog.PathEndpointInfo {
+func toTupleEndpointInfo(addr *net.UDPAddr) qlog.TupleEndpointInfo {
 	if addr == nil {
-		return qlog.PathEndpointInfo{}
+		return qlog.TupleEndpointInfo{}
 	}
 
-	var info qlog.PathEndpointInfo
+	var info qlog.TupleEndpointInfo
 	if addr.IP == nil || addr.IP.To4() != nil {
 		addrPort := netip.AddrPortFrom(netip.AddrFrom4([4]byte(addr.IP.To4())), uint16(addr.Port))
 		if addrPort.IsValid() {
@@ -284,14 +307,25 @@ func toPathEndpointInfo(addr *net.UDPAddr) qlog.PathEndpointInfo {
 	return info
 }
 
-// startedConnectionEvent builds a StartedConnection event using consistent logic
+func startedConnectionEvent(local, remote *net.UDPAddr) qlog.StartedConnection {
+	localInfo, remoteInfo := toTupleEndpointInfos(local, remote)
+	return qlog.StartedConnection{Local: localInfo, Remote: remoteInfo}
+}
+
+func tupleAssignedEvent(tupleID string, local, remote net.Addr) qlog.TupleAssigned {
+	localAddr, _ := local.(*net.UDPAddr)
+	remoteAddr, _ := remote.(*net.UDPAddr)
+	localInfo, remoteInfo := toTupleEndpointInfos(localAddr, remoteAddr)
+	return qlog.TupleAssigned{TupleID: tupleID, Local: localInfo, Remote: remoteInfo}
+}
+
+// toTupleEndpointInfos converts the local and remote address using consistent logic
 // for both endpoints. If the local address is unspecified (e.g., dual-stack
 // listener), it selects the family based on the remote address and uses the
 // unspecified address of that family with the local port.
-func startedConnectionEvent(local, remote *net.UDPAddr) qlog.StartedConnection {
-	var localInfo, remoteInfo qlog.PathEndpointInfo
+func toTupleEndpointInfos(local, remote *net.UDPAddr) (localInfo, remoteInfo qlog.TupleEndpointInfo) {
 	if remote != nil {
-		remoteInfo = toPathEndpointInfo(remote)
+		remoteInfo = toTupleEndpointInfo(remote)
 	}
 	if local != nil {
 		if local.IP == nil || local.IP.IsUnspecified() {
@@ -308,8 +342,8 @@ func startedConnectionEvent(local, remote *net.UDPAddr) qlog.StartedConnection {
 				}
 			}
 		} else {
-			localInfo = toPathEndpointInfo(local)
+			localInfo = toTupleEndpointInfo(local)
 		}
 	}
-	return qlog.StartedConnection{Local: localInfo, Remote: remoteInfo}
+	return localInfo, remoteInfo
 }
